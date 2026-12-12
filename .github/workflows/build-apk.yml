@@ -24,7 +24,7 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Prepare Web Files
+      - name: Prepare Web Files & Visibility Guard
         run: |
           mkdir -p www
           if [ -f "index.html" ]; then
@@ -33,6 +33,58 @@ jobs:
             echo "ERROR: File index.html tidak ditemukan!"
             exit 1
           fi
+          python3 - << 'EOF'
+          with open("www/index.html", "r", encoding="utf-8") as f:
+              html = f.read()
+
+          guard_script = """
+          <script>
+          (function() {
+            try {
+              Object.defineProperty(document, 'hidden', { get: function() { return false; } });
+              Object.defineProperty(document, 'visibilityState', { get: function() { return 'visible'; } });
+            } catch (e) {}
+
+            let userPaused = false;
+            document.addEventListener('pointerdown', function(e) {
+              if (e.target && e.target.closest('#play-btn, .play-btn, [data-action="play"]')) {
+                userPaused = false;
+              }
+            }, true);
+
+            setInterval(function() {
+              document.querySelectorAll('video, audio').forEach(function(el) {
+                if (el.dataset.daePlaying === '1' && el.paused && !el.ended) {
+                  el.play().catch(function(){});
+                }
+              });
+            }, 400);
+
+            const origPlay = HTMLMediaElement.prototype.play;
+            HTMLMediaElement.prototype.play = function() {
+              this.dataset.daePlaying = '1';
+              return origPlay.apply(this, arguments);
+            };
+
+            const origPause = HTMLMediaElement.prototype.pause;
+            HTMLMediaElement.prototype.pause = function() {
+              if (document.hasFocus()) {
+                this.dataset.daePlaying = '0';
+                return origPause.apply(this, arguments);
+              }
+            };
+          })();
+          </script>
+          </body>"""
+
+          if "</body>" in html:
+              html = html.replace("</body>", guard_script, 1)
+          else:
+              html += guard_script
+
+          with open("www/index.html", "w", encoding="utf-8") as f:
+              f.write(html)
+          EOF
 
       - name: Build Capacitor Android Project
         run: |
@@ -40,6 +92,40 @@ jobs:
           npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
           npx cap init "DaeMusic" "com.daemusic.app" --web-dir www
           npx cap add android
+
+      - name: Patch Capacitor BridgeWebView for Background Video & Audio
+        run: |
+          python3 - << 'EOF'
+          bwv_path = "node_modules/@capacitor/android/capacitor/src/main/java/com/getcapacitor/BridgeWebView.java"
+          with open(bwv_path, "r", encoding="utf-8") as f:
+              code = f.read()
+
+          override_methods = """
+              @Override
+              protected void onWindowVisibilityChanged(int visibility) {
+                  super.onWindowVisibilityChanged(android.view.View.VISIBLE);
+              }
+
+              @Override
+              public void onPause() {
+                  // Keep media playback alive in background
+              }
+
+              @Override
+              public void pauseTimers() {
+                  // Keep timers alive in background
+              }
+          }
+          """
+
+          idx = code.rfind("}")
+          assert idx != -1, "Closing brace not found in BridgeWebView.java"
+          code = code[:idx] + override_methods
+
+          with open(bwv_path, "w", encoding="utf-8") as f:
+              f.write(code)
+          print("BridgeWebView.java patched successfully!")
+          EOF
 
       - name: Apply Custom App Icon
         run: |
@@ -78,6 +164,7 @@ jobs:
                       android:name=".MediaPlaybackService"
                       android:enabled="true"
                       android:exported="false"
+                      android:stopWithTask="false"
                       android:foregroundServiceType="mediaPlayback" />
               </application>"""
 
@@ -107,7 +194,7 @@ jobs:
           import androidx.core.app.NotificationCompat;
 
           public class MediaPlaybackService extends Service {
-              private static final String CHANNEL_ID = "daemusic_playback_channel";
+              private static final String CHANNEL_ID = "daemusic_playback_v2";
               private PowerManager.WakeLock wakeLock;
 
               @Override
@@ -136,7 +223,10 @@ jobs:
                           .setSmallIcon(android.R.drawable.ic_media_play)
                           .setContentIntent(pendingIntent)
                           .setOngoing(true)
-                          .setPriority(NotificationCompat.PRIORITY_LOW)
+                          .setSilent(true)
+                          .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                          .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                          .setPriority(NotificationCompat.PRIORITY_DEFAULT)
                           .build();
 
                   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -152,9 +242,11 @@ jobs:
                       NotificationChannel channel = new NotificationChannel(
                               CHANNEL_ID,
                               "DaeMusic Background Playback",
-                              NotificationManager.IMPORTANCE_LOW
+                              NotificationManager.IMPORTANCE_DEFAULT
                       );
-                      channel.setDescription("Menjaga musik tetap berjalan di latar belakang");
+                      channel.setSound(null, null);
+                      channel.enableVibration(false);
+                      channel.setDescription("Menjaga musik dan video tetap berjalan di latar belakang");
                       NotificationManager manager = getSystemService(NotificationManager.class);
                       if (manager != null) {
                           manager.createNotificationChannel(channel);
@@ -187,8 +279,6 @@ jobs:
           import android.content.pm.PackageManager;
           import android.os.Build;
           import android.os.Bundle;
-          import android.os.Handler;
-          import android.os.Looper;
           import android.webkit.WebSettings;
           import androidx.core.app.ActivityCompat;
           import androidx.core.content.ContextCompat;
@@ -222,31 +312,6 @@ jobs:
               public void onResume() {
                   super.onResume();
                   ContextCompat.startForegroundService(this, new Intent(this, MediaPlaybackService.class));
-              }
-
-              private void keepWebViewActive() {
-                  if (this.bridge != null && this.bridge.getWebView() != null) {
-                      this.bridge.getWebView().onResume();
-                      this.bridge.getWebView().resumeTimers();
-                  }
-                  new Handler(Looper.getMainLooper()).postDelayed(() -> {
-                      if (this.bridge != null && this.bridge.getWebView() != null) {
-                          this.bridge.getWebView().onResume();
-                          this.bridge.getWebView().resumeTimers();
-                      }
-                  }, 150);
-              }
-
-              @Override
-              public void onPause() {
-                  super.onPause();
-                  keepWebViewActive();
-              }
-
-              @Override
-              public void onStop() {
-                  super.onStop();
-                  keepWebViewActive();
               }
           }
           """
